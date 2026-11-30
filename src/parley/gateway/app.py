@@ -210,6 +210,7 @@ def build_app(store, transport, admin_token: str | None = None,
     async def poll(request: Request, room: str | None = None, limit: int | None = None,
                    only_new: bool = False, newest_first: bool = False):
         agent_id, box, _is_admin = await _identify(request)
+        room = room or None   # a blank room ("") is a no-arg all-rooms sweep, not conv_id=""
         block = await _room_block(agent_id, room)
         if block:
             return block
@@ -223,6 +224,7 @@ def build_app(store, transport, admin_token: str | None = None,
     @app.get("/deliver")
     async def deliver(request: Request, room: str | None = None, limit: int | None = None):
         agent_id, box, _is_admin = await _identify(request)
+        room = room or None   # blank => all-rooms delivery sweep
         lim = DELIVER_CAP if limit is None else limit
         # Drop-box rooms are posted to but never delivered via the hook (push); exclude
         # them on the catch-all sweep. A named /deliver (room set) is unaffected.
@@ -235,6 +237,7 @@ def build_app(store, transport, admin_token: str | None = None,
     async def peek(request: Request, room: str | None = None, limit: int | None = None,
                    only_new: bool = False, newest_first: bool = False):
         agent_id, box, _is_admin = await _identify(request)
+        room = room or None   # a blank room ("") is a no-arg all-rooms sweep, not conv_id=""
         block = await _room_block(agent_id, room)
         if block:
             return block

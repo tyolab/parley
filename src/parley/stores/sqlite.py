@@ -185,6 +185,9 @@ class SqliteStore:
 
     async def _collect(self, agent_id, room, box, advance, box_view, limit=None,
                        only_new=False, exclude=None, newest_first=False):
+        # A blank room is an all-rooms sweep, never a literal conv_id="" (which would
+        # match nothing and silently return empty while rooms still have unread).
+        room = room or None
         pred, _extra = self_filter(agent_id, box, "from_agent", ":agent", ":box",
                                    box_view=box_view)
         # `exclude` (drop-box/muted rooms) applies ONLY to the all-rooms sweep; naming a

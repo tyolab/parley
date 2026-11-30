@@ -244,6 +244,19 @@ async def test_recent_annotates_per_recipient_delivery(store):
     assert sorted(rec[0]["received_by"]) == ["bob", "carol"] and rec[0]["pending"] == []
 
 
+async def test_blank_room_is_all_rooms_sweep(store):
+    # A blank room ("") must behave like a no-arg all-rooms sweep, NOT a literal conv_id=""
+    # (which matches nothing and silently returns [] while rooms still have unread). This
+    # is the store-backend#5 regression: a /catchup whose client sent conv="" got {} and
+    # missed direct messages; list_convs still showed them and a per-room poll returned them.
+    await store.create_room("a", "alice"); await store.join("a", "bob")
+    await store.create_room("b", "alice"); await store.join("b", "bob")
+    await store.say("a", "alice", "m-a"); await store.say("b", "alice", "m-b")
+    assert sorted(o["conv"] for o in await store.peek("bob", room="", box=None)) == ["a", "b"]
+    assert sorted(o["conv"] for o in
+                  await store.peek("bob", room="", box=None, newest_first=True)) == ["a", "b"]
+
+
 async def test_connect_migrates_old_db_missing_delivery_column(tmp_path):
     # A DB created before the delivery cursor (no delivery_read_id) must be migrated
     # by connect(), not crash on the box_view delivery path.

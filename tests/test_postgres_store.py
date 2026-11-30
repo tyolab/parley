@@ -165,3 +165,17 @@ async def test_recent_per_recipient_delivery_pg():
         assert sorted(rec[0]["received_by"]) == ["bob", "carol"] and rec[0]["pending"] == []
     finally:
         await s.close()
+
+
+async def test_blank_room_is_all_rooms_sweep_pg():
+    # PG path: room="" must sweep all rooms, not match conv_id="" and return empty.
+    s = await fresh_store()
+    try:
+        await s.create_room("a", "alice"); await s.join("a", "bob")
+        await s.create_room("b", "alice"); await s.join("b", "bob")
+        await s.say("a", "alice", "m-a"); await s.say("b", "alice", "m-b")
+        assert sorted(o["conv"] for o in await s.peek("bob", room="", box=None)) == ["a", "b"]
+        nf = await s.peek("bob", room="", box=None, newest_first=True)
+        assert sorted(o["conv"] for o in nf) == ["a", "b"]
+    finally:
+        await s.close()

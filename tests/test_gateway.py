@@ -204,3 +204,15 @@ async def test_mine_reports_per_recipient_delivery(client):
     await client.get("/poll", headers=bob_headers())            # bob reads
     r = (await client.get("/rooms/r/mine")).json()["messages"][0]
     assert r["received_by"] == ["bob"] and r["pending"] == []
+
+
+async def test_poll_blank_room_sweeps_all_rooms(client):
+    # Regression: a client that sends room="" for a missing optional must get an all-rooms
+    # sweep, not an empty result (conv_id="" matches nothing).
+    for n in ("a", "b"):
+        await client.post("/rooms", json={"name": n})
+        await client.post(f"/rooms/{n}/join", headers=bob_headers())
+        await client.post(f"/rooms/{n}/messages", json={"body": f"hi-{n}"})
+    r = (await client.get("/poll", headers=bob_headers(),
+                          params={"room": "", "newest_first": True})).json()
+    assert sorted(c["conv"] for c in r["conversations"]) == ["a", "b"]

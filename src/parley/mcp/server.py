@@ -140,6 +140,7 @@ def build_mcp_app(store, admin_token):
         A no-arg sweep (conv=None) skips drop-box rooms like 'parley-feedback' so their
         backlog can't bury the live conversation; name such a room to read it."""
         agent = _agent()
+        conv = conv or None   # a blank conv ("") is a no-arg all-rooms sweep, not conv_id=""
         err = await _room_error(conv, agent)
         if err:
             return err
@@ -159,6 +160,7 @@ def build_mcp_app(store, admin_token):
         A named room that does not exist, or that you have not joined, returns an explicit
         `error` (not an empty result)."""
         agent = _agent()
+        conv = conv or None   # a blank conv ("") is a no-arg all-rooms sweep, not conv_id=""
         err = await _room_error(conv, agent)
         if err:
             return err

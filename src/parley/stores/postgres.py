@@ -183,6 +183,9 @@ class PostgresStore:
 
     async def _collect(self, agent_id, room, box, advance, box_view, limit=None,
                        only_new=False, exclude=None, newest_first=False):
+        # A blank room is an all-rooms sweep, never a literal conv_id="" (which would
+        # match nothing and silently return empty while rooms still have unread).
+        room = room or None
         # box_view reuses $3 (agent) in the predicate exactly like board._self_filter;
         # extra is empty and $4 is used below only as the per-room LIMIT.
         pred, _extra = self_filter(agent_id, box, "from_agent", "$3", "$4", box_view=box_view)
