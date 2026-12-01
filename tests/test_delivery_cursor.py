@@ -257,6 +257,48 @@ async def test_blank_room_is_all_rooms_sweep(store):
                   await store.peek("bob", room="", box=None, newest_first=True)) == ["a", "b"]
 
 
+async def test_reboot_badge_inherits_sibling_rooms_and_cursor(store):
+    # The reboot bug: a box restarts, the session gets a NEW badge (#7), which under
+    # full-handle membership was a stranger to every room #6 joined -> "not a member" +
+    # full-history replay. Inherit-on-first-contact: #7 keeps #6's rooms AND read position.
+    await store.create_room("hilia", "alice")
+    await store.join("hilia", "work3-agent-reach#6")
+    for i in range(3):
+        await store.say("hilia", "alice", f"m{i}")
+    got = await store.poll("work3-agent-reach#6", box="work3")   # #6 reads m0,m1,m2
+    assert [m["body"] for o in got for m in o["messages"]] == ["m0", "m1", "m2"]
+    await store.say("hilia", "alice", "m3")                      # arrives after #6's read
+    # reboot -> fresh badge #7, never joined anything:
+    assert await store.is_member("hilia", "work3-agent-reach#7") is True   # inherited, no join
+    got7 = await store.poll("work3-agent-reach#7", box="work3")
+    assert [m["body"] for o in got7 for m in o["messages"]] == ["m3"]       # no replay of m0..m2
+
+
+async def test_concurrent_badges_diverge_and_neither_misses(store):
+    # Two live badges of the same agent each seed once then keep OWN cursors, so a new
+    # message reaches BOTH (no shared mailbox, no sibling starving the other).
+    await store.create_room("r", "alice")
+    await store.join("r", "work3-agent-reach#6")
+    await store.say("r", "alice", "old")
+    await store.poll("work3-agent-reach#6", box="work3")          # #6 reads "old"
+    await store.is_member("r", "work3-agent-reach#7")             # #7 seeds from #6 (cursor=old)
+    await store.say("r", "alice", "new")
+    a = await store.poll("work3-agent-reach#6", box="work3")
+    b = await store.poll("work3-agent-reach#7", box="work3")
+    assert [m["body"] for o in a for m in o["messages"]] == ["new"]
+    assert [m["body"] for o in b for m in o["messages"]] == ["new"]   # sibling didn't eat it
+
+
+async def test_distinct_name_inherits_nothing(store):
+    # A genuinely different agent name has no sibling, so it inherits nothing and is not
+    # silently auto-joined (seeding is scoped to the same real_id).
+    await store.create_room("r", "alice")
+    await store.join("r", "work3-agent-reach#1")
+    await store.say("r", "alice", "hi")
+    assert await store.is_member("r", "work3-agent-other#1") is False
+    assert await store.poll("work3-agent-other#1", box="work3") == []
+
+
 async def test_connect_migrates_old_db_missing_delivery_column(tmp_path):
     # A DB created before the delivery cursor (no delivery_read_id) must be migrated
     # by connect(), not crash on the box_view delivery path.

@@ -3,6 +3,7 @@ import datetime
 
 import aiosqlite
 
+from parley.core.identity import real_id
 from parley.core.store import self_filter
 from parley.core.tokens import new_token
 
@@ -55,6 +56,8 @@ class SqliteStore:
     def __init__(self, db: aiosqlite.Connection):
         self._db = db
         self._wlock = asyncio.Lock()
+        # Per-process cache: the inherit-on-first-contact probe runs once per agent.
+        self._seeded: set[str] = set()
         self.on_message = None  # optional async(conv, frm, mid) nudge hook (used by a later plan)
 
     @classmethod
@@ -97,7 +100,35 @@ class SqliteStore:
         r = await cur.fetchone()
         return dict(r) if r else None
 
+    async def _seed_if_new(self, agent_id):
+        """Inherit-on-first-contact (see PostgresStore._seed_if_new): the first time a new
+        session badge is seen with no membership of its own, copy its siblings' rooms with
+        the furthest cursor per room, so a reboot's fresh badge keeps the old one's rooms
+        and read position. Idempotent, once per agent per process; must not be called while
+        holding self._wlock (it takes it itself)."""
+        if not agent_id or agent_id in self._seeded:
+            return
+        rid = real_id(agent_id)
+        if rid and rid != agent_id:
+            async with self._wlock:
+                cur = await self._db.execute(
+                    "SELECT 1 FROM conv_members WHERE agent_id=? LIMIT 1", (agent_id,))
+                if not await cur.fetchone():
+                    # substr(agent_id||'#',1,instr(agent_id||'#','#')-1) is the sibling's
+                    # real_id (a slug has no '#'); MAX(cursor) per room = furthest reached.
+                    await self._db.execute(
+                        "INSERT OR IGNORE INTO conv_members "
+                        "(conv_id, agent_id, joined_at, last_read_id, delivery_read_id) "
+                        "SELECT conv_id, ?, ?, MAX(last_read_id), MAX(delivery_read_id) "
+                        "FROM conv_members WHERE agent_id <> ? AND "
+                        "substr(agent_id||'#',1,instr(agent_id||'#','#')-1) = ? "
+                        "GROUP BY conv_id",
+                        (agent_id, _now(), agent_id, rid))
+                    await self._db.commit()
+        self._seeded.add(agent_id)
+
     async def join(self, name, agent_id):
+        await self._seed_if_new(agent_id)
         cur = await self._db.execute("SELECT 1 FROM conversations WHERE id=?", (name,))
         if not await cur.fetchone():
             return {"joined": False, "exists": False}
@@ -124,6 +155,7 @@ class SqliteStore:
         return {"left": True}
 
     async def is_member(self, name, agent_id):
+        await self._seed_if_new(agent_id)
         cur = await self._db.execute(
             "SELECT 1 FROM conv_members WHERE conv_id=? AND agent_id=?", (name, agent_id))
         return (await cur.fetchone()) is not None
@@ -188,6 +220,7 @@ class SqliteStore:
         # A blank room is an all-rooms sweep, never a literal conv_id="" (which would
         # match nothing and silently return empty while rooms still have unread).
         room = room or None
+        await self._seed_if_new(agent_id)   # a reboot-fresh badge inherits its rooms first
         pred, _extra = self_filter(agent_id, box, "from_agent", ":agent", ":box",
                                    box_view=box_view)
         # `exclude` (drop-box/muted rooms) applies ONLY to the all-rooms sweep; naming a
@@ -400,6 +433,7 @@ class SqliteStore:
                 for r in rows]
 
     async def list_rooms(self, agent_id, box=None):
+        await self._seed_if_new(agent_id)
         pred, _extra = self_filter(agent_id, box, "x.from_agent", ":agent", ":box")
         q = ("SELECT m.conv_id AS conv, "
              "(SELECT count(*) FROM conv_messages x WHERE x.conv_id=m.conv_id "

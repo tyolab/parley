@@ -1,6 +1,20 @@
 import re
 from collections.abc import Callable
 
+_BADGE_RE = re.compile(r"#\d+$")
+
+
+def real_id(handle: str | None) -> str | None:
+    """The STABLE identity behind a per-session badge: the handle with its trailing
+    '#<n>' badge stripped. 'work3-agent-reach#6' -> 'work3-agent-reach'; a handle with
+    no badge (a bare box, or a stem) is returned unchanged. A slug can never contain '#'
+    (slugify strips it), so a handle has at most one '#', its badge separator. All of an
+    agent's session badges share a real_id, which is what membership/read-cursor
+    continuity keys on across a reboot (a new badge inherits the real_id's rooms)."""
+    if not handle:
+        return handle
+    return _BADGE_RE.sub("", handle)
+
 
 def compose_agent_id(box: str | None, handle: str | None) -> str | None:
     """Compose the effective agent identity from an authenticated box id and an

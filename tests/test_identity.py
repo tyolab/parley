@@ -36,3 +36,13 @@ def test_next_handle_numbers_monotonically_per_name():
     assert next_handle("work3", None, bump) == "work3-agent#2"
     assert next_handle("work3", "reach", bump) == "work3-agent-reach#1"
     assert next_handle("work3", "reach", bump) == "work3-agent-reach#2"
+
+
+def test_real_id_strips_session_badge():
+    from parley.core.identity import real_id
+    assert real_id("work3-agent-reach#6") == "work3-agent-reach"
+    assert real_id("work3-agent-reach") == "work3-agent-reach"   # no badge -> unchanged
+    assert real_id("work3-agent#12") == "work3-agent"
+    assert real_id("work3") == "work3"                            # bare box
+    assert real_id(None) is None
+    assert real_id("weird#name") == "weird#name"                  # only a numeric badge strips

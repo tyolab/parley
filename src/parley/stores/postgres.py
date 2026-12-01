@@ -1,5 +1,6 @@
 import asyncpg
 
+from parley.core.identity import real_id
 from parley.core.store import self_filter
 from parley.core.tokens import new_token
 
@@ -49,6 +50,9 @@ class PostgresStore:
     def __init__(self, pool):
         self._pool = pool
         self.on_message = None
+        # Per-process cache of agent_ids already checked for membership seeding, so the
+        # inherit-on-first-contact probe runs at most once per agent per process.
+        self._seeded: set[str] = set()
         # Bound how long a say waits for the per-room advisory lock. On timeout the
         # transaction aborts BEFORE the insert (nothing written), so the send fails
         # cleanly and is safe to retry instead of hanging into an ambiguous error.
@@ -93,7 +97,37 @@ class PostgresStore:
                 "SELECT id,title,created_by,status FROM conversations WHERE id=$1", name)
         return dict(r) if r else None
 
+    async def _seed_if_new(self, agent_id):
+        """Inherit-on-first-contact: the first time a NEW session badge
+        ('<real_id>#<n>') is seen with no membership of its own, copy the memberships of
+        its siblings (same real_id, other badges) — taking the FURTHEST cursor per room —
+        so a reboot's fresh badge keeps the old one's rooms and read position instead of
+        looking un-joined and replaying history. Concurrent badges each seed once then
+        diverge (own rows), so they never share a mailbox. Idempotent and gated so it runs
+        at most once per agent per process; a handle with no badge (rid == agent_id) has
+        no parent to inherit and is just marked seen."""
+        if not agent_id or agent_id in self._seeded:
+            return
+        rid = real_id(agent_id)
+        if rid and rid != agent_id:
+            async with self._pool.acquire() as c:
+                has = await c.fetchval(
+                    "SELECT 1 FROM conv_members WHERE agent_id=$1 LIMIT 1", agent_id)
+                if not has:
+                    # split_part(agent_id,'#',1) is the sibling's real_id (a slug has no
+                    # '#'); GREATEST via MAX(cursor) per room = the furthest any prior
+                    # incarnation reached. ON CONFLICT keeps an existing row untouched.
+                    await c.execute(
+                        "INSERT INTO conv_members (conv_id, agent_id, last_read_id, "
+                        "delivery_read_id) SELECT conv_id, $1, MAX(last_read_id), "
+                        "MAX(delivery_read_id) FROM conv_members "
+                        "WHERE agent_id <> $1 AND split_part(agent_id, '#', 1) = $2 "
+                        "GROUP BY conv_id ON CONFLICT (conv_id, agent_id) DO NOTHING",
+                        agent_id, rid)
+        self._seeded.add(agent_id)
+
     async def join(self, name, agent_id):
+        await self._seed_if_new(agent_id)
         async with self._pool.acquire() as c:
             if not await c.fetchval("SELECT 1 FROM conversations WHERE id=$1", name):
                 return {"joined": False, "exists": False}
@@ -115,6 +149,7 @@ class PostgresStore:
         return {"left": True}
 
     async def is_member(self, name, agent_id):
+        await self._seed_if_new(agent_id)
         async with self._pool.acquire() as c:
             return bool(await c.fetchval(
                 "SELECT 1 FROM conv_members WHERE conv_id=$1 AND agent_id=$2", name, agent_id))
@@ -126,6 +161,7 @@ class PostgresStore:
         return [r["agent_id"] for r in rows]
 
     async def say(self, name, agent_id, body, kind="say"):
+        await self._seed_if_new(agent_id)   # a reboot-fresh badge keeps its inherited rooms
         async with self._pool.acquire() as c:
             if not await c.fetchval(
                     "SELECT 1 FROM conv_members WHERE conv_id=$1 AND agent_id=$2", name, agent_id):
@@ -186,6 +222,7 @@ class PostgresStore:
         # A blank room is an all-rooms sweep, never a literal conv_id="" (which would
         # match nothing and silently return empty while rooms still have unread).
         room = room or None
+        await self._seed_if_new(agent_id)   # a reboot-fresh badge inherits its rooms first
         # box_view reuses $3 (agent) in the predicate exactly like board._self_filter;
         # extra is empty and $4 is used below only as the per-room LIMIT.
         pred, _extra = self_filter(agent_id, box, "from_agent", "$3", "$4", box_view=box_view)
@@ -386,6 +423,7 @@ class PostgresStore:
                 for r in rows]
 
     async def list_rooms(self, agent_id, box=None):
+        await self._seed_if_new(agent_id)
         pred, _extra = self_filter(agent_id, box, "x.from_agent", "$1", "$2")
         async with self._pool.acquire() as c:
             rows = await c.fetch(

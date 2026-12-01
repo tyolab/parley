@@ -179,3 +179,27 @@ async def test_blank_room_is_all_rooms_sweep_pg():
         assert sorted(o["conv"] for o in nf) == ["a", "b"]
     finally:
         await s.close()
+
+
+async def test_reboot_badge_inherits_rooms_and_cursor_pg():
+    # PG path for inherit-on-first-contact: a new session badge keeps its sibling's rooms
+    # and furthest read position across a reboot, instead of looking un-joined.
+    s = await fresh_store()
+    try:
+        await s.create_room("hilia", "alice")
+        await s.join("hilia", "work3-agent-reach#6")
+        for i in range(3):
+            await s.say("hilia", "alice", f"m{i}")
+        await s.poll("work3-agent-reach#6", box="work3")          # #6 reads m0..m2
+        await s.say("hilia", "alice", "m3")
+        assert await s.is_member("hilia", "work3-agent-reach#7") is True
+        got = await s.poll("work3-agent-reach#7", box="work3")
+        assert [m["body"] for o in got for m in o["messages"]] == ["m3"]
+        # a fresh badge whose FIRST action is a plain say must inherit membership too
+        # (postgres say does its OWN membership check, not via is_member)
+        assert (await s.say("hilia", "work3-agent-reach#8", "hi from reboot"))["ok"] is True
+        # a distinct name inherits nothing
+        assert await s.is_member("hilia", "work3-agent-other#1") is False
+        assert (await s.say("hilia", "work3-agent-other#1", "nope"))["ok"] is False
+    finally:
+        await s.close()
