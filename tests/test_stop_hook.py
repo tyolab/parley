@@ -20,3 +20,10 @@ def test_decide_notify_mode_or_reentry():
     assert a["kind"] == "notify"
     b = decide({"conversations": _convs()}, stop_hook_active=True, mode="engage")
     assert b["kind"] == "notify"  # reentry does not block again
+
+
+def test_decide_off_is_noop():
+    # PARLEY_STOP_MODE=off -> hook never surfaces, even with pending messages (a
+    # fleet watcher owns the waking). main() also early-exits before the /deliver fetch.
+    assert decide({"conversations": _convs()}, stop_hook_active=False, mode="off")["kind"] == "allow"
+    assert decide({"conversations": _convs()}, stop_hook_active=True, mode="off")["kind"] == "allow"

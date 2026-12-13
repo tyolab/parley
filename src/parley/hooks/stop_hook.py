@@ -4,7 +4,9 @@ Parley gateway's catch-all delivery endpoint and surface them. Fail-open: any er
 exits 0 so a session is never wedged.
 
 Env: PARLEY_GW (default http://127.0.0.1:8790), PARLEY_TOKEN (agent bearer),
-PARLEY_AGENT (handle), PARLEY_STOP_MODE (engage|notify, default engage)."""
+PARLEY_AGENT (handle), PARLEY_STOP_MODE (engage|notify|off, default engage). off = the
+hook does nothing (no fetch, no surface) — for a pane whose waking an external manager
+(e.g. a fleet UI watcher) owns, so the hook and the watcher don't both wake it."""
 import json
 import os
 import sys
@@ -20,6 +22,8 @@ def format_messages(conversations):
 
 
 def decide(poll_result, stop_hook_active, mode):
+    if mode == "off":
+        return {"kind": "allow"}   # hook disabled; main() also skips the fetch for off
     convs = (poll_result or {}).get("conversations") or []
     if not any(c.get("messages") for c in convs):
         return {"kind": "allow"}
@@ -49,10 +53,14 @@ def main():
     # Fail-open across the ENTIRE decision path (fetch + decide + print): a Stop hook
     # must never wedge a session on any error, including an unexpected response shape.
     try:
+        mode = os.environ.get("PARLEY_STOP_MODE", "engage")
+        if mode == "off":
+            # Hook disabled: skip the /deliver call entirely so an externally-managed
+            # (e.g. fleet-watched) pane is never double-woken by both hook and watcher.
+            sys.exit(0)
         gw = os.environ.get("PARLEY_GW", "http://127.0.0.1:8790")
         token = os.environ.get("PARLEY_TOKEN")
         handle = os.environ.get("PARLEY_AGENT")
-        mode = os.environ.get("PARLEY_STOP_MODE", "engage")
         poll = fetch_deliver(gw, token, handle)
         action = decide(poll, stop_hook_active, mode)
         if action["kind"] == "block":
