@@ -203,3 +203,27 @@ async def test_reboot_badge_inherits_rooms_and_cursor_pg():
         assert (await s.say("hilia", "work3-agent-other#1", "nope"))["ok"] is False
     finally:
         await s.close()
+
+
+async def test_checkin_negotiate_and_legacy_seed_pg():
+    s = await fresh_store()
+    try:
+        a = await s.checkin("work3", "work3-agent-trader", "T", "", "pane-A")
+        assert a["real_id"] == "work3-agent-trader"
+        b = await s.checkin("work3", "work3-agent-trader", "T2", "", "pane-B")
+        assert b["real_id"] == "work3-agent-trader-2" and b["negotiated"] is True
+        # legacy seeding on rename
+        await s.create_room("r1", "x"); await s.join("r1", "work3-agent-trader#3")
+        await s.say("r1", "x", "m1")
+        r = await s.checkin("work3", "work3-agent-trader-fx", "FX", "", "p1",
+                            legacy_handle="work3-agent-trader#3")
+        assert [x["conv"] for x in r["rooms"]] == ["r1"]
+        got = await s.poll(r["handle"], box="work3")
+        assert any(m["body"] == "m1" for o in got for m in o["messages"])
+        # heartbeat/release + metadata
+        assert (await s.heartbeat("work3", "work3-agent-trader", "pane-A"))["ok"] is True
+        assert (await s.heartbeat("work3", "work3-agent-trader", "pane-Z"))["ok"] is False
+        m = await s.get_agent_meta("work3-agent-trader")
+        assert m["name"] == "T" and m["live"] is True
+    finally:
+        await s.close()

@@ -10,6 +10,12 @@ from parley.gateway.identity import _bearer, resolve_identity
 
 _BOX_RE = r"[A-Za-z0-9._-]+"
 
+
+def _box_ns_ok(real_id: str | None, box: str | None) -> bool:
+    """A real_id a box may claim/own: the box itself or '<box>-...' (same anti-spoof
+    boundary as compose_agent_id, so a box can only check in identities under its namespace)."""
+    return bool(real_id) and bool(box) and (real_id == box or real_id.startswith(box + "-"))
+
 # Default per-room message cap for the read endpoints, so one busy room's backlog
 # can't overflow a caller's output budget. A caller can override with ?limit=N
 # (limit=0 means "no cap"). See store._collect for the drain-oldest/"more" semantics.
@@ -280,5 +286,57 @@ def build_app(store, transport, admin_token: str | None = None,
         matched = requested is None or agent_id == requested
         return {"box": box, "agent_id": agent_id, "requested": requested,
                 "matched": matched, "is_admin": is_admin}
+
+    def _require_box_ns(real_id, box):
+        if not _box_ns_ok(real_id, box):
+            raise HTTPException(status_code=400,
+                                detail=f"real_id must be '{box}' or start with '{box}-'")
+
+    @app.post("/checkin")
+    async def checkin(request: Request, payload: dict):
+        # Claim/negotiate a stable real_id + start its lease + assign a badge + mirror
+        # name/job (Tyotor-authoritative). Authed by the box token; anti-spoof via box ns.
+        _agent_id, box, _is_admin = await _identify(request)
+        real_id_req = _str_field(payload, "real_id", nonblank=True)
+        _require_box_ns(real_id_req, box)
+        return await store.checkin(
+            box, real_id_req,
+            _str_field(payload, "name", required=False),
+            _str_field(payload, "job_description", required=False),
+            _str_field(payload, "pane_id", required=False),
+            resume=bool(payload.get("resume")),
+            legacy_handle=_str_field(payload, "legacy_handle", required=False))
+
+    @app.post("/heartbeat")
+    async def heartbeat(request: Request, payload: dict):
+        _agent_id, box, _is_admin = await _identify(request)
+        real_id_req = _str_field(payload, "real_id", nonblank=True)
+        _require_box_ns(real_id_req, box)
+        return await store.heartbeat(box, real_id_req, _str_field(payload, "pane_id", required=False))
+
+    @app.post("/release")
+    async def release(request: Request, payload: dict):
+        _agent_id, box, _is_admin = await _identify(request)
+        real_id_req = _str_field(payload, "real_id", nonblank=True)
+        _require_box_ns(real_id_req, box)
+        return await store.release(box, real_id_req, _str_field(payload, "pane_id", required=False))
+
+    @app.put("/agents/{real_id}")
+    async def put_agent(request: Request, real_id: str, payload: dict):
+        # Live metadata edit (Tyotor overwrites name/job when the user edits a role).
+        _agent_id, box, _is_admin = await _identify(request)
+        _require_box_ns(real_id, box)
+        return await store.set_agent_meta(box, real_id,
+                                          _str_field(payload, "name", required=False),
+                                          _str_field(payload, "job_description", required=False))
+
+    @app.get("/agents/{real_id}")
+    async def get_agent(request: Request, real_id: str):
+        # Read an agent's role + liveness (any authed caller — for cross-agent display).
+        await _identify(request)
+        meta = await store.get_agent_meta(real_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=f"no agent '{real_id}'")
+        return meta
 
     return app

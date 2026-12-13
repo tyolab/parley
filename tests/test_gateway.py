@@ -239,3 +239,22 @@ async def test_box_rooms_batched_unread(client):
     assert r["box"] == "work3"
     assert r["agents"]["work3-a"] == [{"conv": "r1", "unread": 0}]   # own msg excluded
     assert r["agents"]["work3-b"] == [{"conv": "r1", "unread": 1}]   # sees a's msg
+
+
+async def test_checkin_lease_meta_http(client):
+    r = (await client.post("/checkin", json={"real_id": "work3-agent-reach", "name": "Reach",
+         "job_description": "iOS", "pane_id": "p1"}, headers=boxh("work3", "work3"))).json()
+    assert r["real_id"] == "work3-agent-reach" and r["handle"].startswith("work3-agent-reach#")
+    m = (await client.get("/agents/work3-agent-reach", headers=boxh("work3", "work3"))).json()
+    assert m["name"] == "Reach" and m["live"] is True
+    assert (await client.post("/heartbeat", json={"real_id": "work3-agent-reach", "pane_id": "p1"},
+            headers=boxh("work3", "work3"))).json()["ok"] is True
+    # a real_id outside the caller's box namespace is refused
+    bad = await client.post("/checkin", json={"real_id": "other-agent-x", "pane_id": "p1"},
+                            headers=boxh("work3", "work3"))
+    assert bad.status_code == 400
+    # PUT overwrites the mirror
+    await client.put("/agents/work3-agent-reach", json={"name": "Reach2", "job_description": "android"},
+                     headers=boxh("work3", "work3"))
+    m2 = (await client.get("/agents/work3-agent-reach", headers=boxh("work3", "work3"))).json()
+    assert m2["name"] == "Reach2" and m2["job_description"] == "android"

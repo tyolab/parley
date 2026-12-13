@@ -1,11 +1,24 @@
 import asyncio
 import datetime
+import os
 
 import aiosqlite
 
 from parley.core.identity import real_id
 from parley.core.store import self_filter
 from parley.core.tokens import new_token
+
+
+def _lease_ttl():
+    try:
+        return max(30, int(os.environ.get("PARLEY_LEASE_TTL_SEC", "600")))
+    except (ValueError, TypeError):
+        return 600
+
+
+def _iso_in(seconds):
+    return (datetime.datetime.now(datetime.UTC)
+            + datetime.timedelta(seconds=seconds)).isoformat()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -45,6 +58,17 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_box_idx ON agent_tokens (box);
+CREATE TABLE IF NOT EXISTS agents (
+  real_id         TEXT PRIMARY KEY,
+  box             TEXT NOT NULL,
+  name            TEXT,
+  job_description TEXT,
+  lease_pane      TEXT,
+  lease_expires   TEXT,
+  first_seen      TEXT NOT NULL,
+  last_seen       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agents_box_idx ON agents (box);
 """
 
 
@@ -458,6 +482,117 @@ class SqliteStore:
             "SELECT DISTINCT conv_id FROM conv_members "
             "WHERE agent_id=? OR agent_id LIKE ? || '-%' ORDER BY conv_id", (box, box))
         return [r["conv_id"] for r in await cur.fetchall()]
+
+    async def checkin(self, box, real_id_req, name, job_description, pane_id,
+                      resume=False, legacy_handle=None):
+        """See PostgresStore.checkin — claim/negotiate real_id, start lease, badge, mirror
+        name+job, optional legacy_handle seeding, return handle + rooms."""
+        now = _now()
+        exp = _iso_in(_lease_ttl())
+        base = real_id_req
+        async with self._wlock:
+            effective = None
+            for cand in [base] + [f"{base}-{i}" for i in range(2, 50)]:
+                cur = await self._db.execute(
+                    "SELECT lease_pane, lease_expires FROM agents WHERE real_id=?", (cand,))
+                row = await cur.fetchone()
+                live = bool(row and row["lease_expires"] and row["lease_expires"] > now)
+                mine = bool(row and row["lease_pane"] == pane_id)
+                if row is None or not live or mine:
+                    effective = cand
+                    break
+            effective = effective or base
+            negotiated = effective != base
+            await self._db.execute(
+                "INSERT INTO agent_seq(box,name,n) VALUES(?,?,1) "
+                "ON CONFLICT(box,name) DO UPDATE SET n=n+1", (box, effective))
+            bc = await self._db.execute(
+                "SELECT n FROM agent_seq WHERE box=? AND name=?", (box, effective))
+            badge = (await bc.fetchone())["n"]
+            handle = f"{effective}#{badge}"
+            if legacy_handle:
+                hc = await self._db.execute(
+                    "SELECT 1 FROM conv_members WHERE "
+                    "substr(agent_id||'#',1,instr(agent_id||'#','#')-1)=? LIMIT 1", (effective,))
+                if not await hc.fetchone():
+                    await self._db.execute(
+                        "INSERT OR IGNORE INTO conv_members "
+                        "(conv_id, agent_id, joined_at, last_read_id, delivery_read_id) "
+                        "SELECT conv_id, ?, ?, MAX(last_read_id), MAX(delivery_read_id) "
+                        "FROM conv_members WHERE "
+                        "substr(agent_id||'#',1,instr(agent_id||'#','#')-1)=? GROUP BY conv_id",
+                        (handle, now, real_id(legacy_handle)))
+            await self._db.execute(
+                "INSERT INTO agents (real_id, box, name, job_description, lease_pane, "
+                "lease_expires, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(real_id) DO UPDATE SET name=excluded.name, "
+                "job_description=excluded.job_description, lease_pane=excluded.lease_pane, "
+                "lease_expires=excluded.lease_expires, last_seen=excluded.last_seen",
+                (effective, box, name, job_description, pane_id, exp, now, now))
+            rc = await self._db.execute(
+                "SELECT m.conv_id AS conv, (SELECT count(*) FROM conv_messages x "
+                "WHERE x.conv_id=m.conv_id AND x.id>m.last_read_id AND x.from_agent<>m.agent_id) "
+                "AS unread FROM conv_members m WHERE m.agent_id=? ORDER BY m.conv_id", (handle,))
+            rooms = [{"conv": r["conv"], "unread": int(r["unread"])} for r in await rc.fetchall()]
+            await self._db.commit()
+        return {"handle": handle, "real_id": effective, "badge": int(badge),
+                "negotiated": negotiated, "lease_expires": exp, "rooms": rooms}
+
+    async def heartbeat(self, box, real_id_req, pane_id):
+        now = _now()
+        exp = _iso_in(_lease_ttl())
+        async with self._wlock:
+            cur = await self._db.execute(
+                "SELECT lease_pane, lease_expires FROM agents WHERE real_id=?", (real_id_req,))
+            row = await cur.fetchone()
+            if not row:
+                return {"ok": False, "reason": "no such agent; checkin first"}
+            live = bool(row["lease_expires"] and row["lease_expires"] > now)
+            if live and row["lease_pane"] != pane_id:
+                return {"ok": False, "reason": "lease held by another pane; re-checkin"}
+            await self._db.execute(
+                "UPDATE agents SET lease_pane=?, lease_expires=?, last_seen=? WHERE real_id=?",
+                (pane_id, exp, now, real_id_req))
+            await self._db.commit()
+        return {"ok": True, "lease_expires": exp}
+
+    async def release(self, box, real_id_req, pane_id):
+        now = _now()
+        async with self._wlock:
+            cur = await self._db.execute(
+                "SELECT lease_pane FROM agents WHERE real_id=?", (real_id_req,))
+            row = await cur.fetchone()
+            if row and row["lease_pane"] == pane_id:
+                await self._db.execute(
+                    "UPDATE agents SET lease_expires=?, lease_pane=NULL WHERE real_id=?",
+                    (now, real_id_req))
+                await self._db.commit()
+                return {"ok": True}
+        return {"ok": False, "reason": "not the lease holder"}
+
+    async def set_agent_meta(self, box, real_id_req, name, job_description):
+        now = _now()
+        async with self._wlock:
+            await self._db.execute(
+                "INSERT INTO agents (real_id, box, name, job_description, first_seen, last_seen) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(real_id) DO UPDATE SET name=excluded.name, "
+                "job_description=excluded.job_description, last_seen=excluded.last_seen",
+                (real_id_req, box, name, job_description, now, now))
+            await self._db.commit()
+        return {"ok": True}
+
+    async def get_agent_meta(self, real_id_req):
+        now = _now()
+        cur = await self._db.execute(
+            "SELECT real_id, box, name, job_description, lease_expires, last_seen "
+            "FROM agents WHERE real_id=?", (real_id_req,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        return {"real_id": row["real_id"], "box": row["box"], "name": row["name"],
+                "job_description": row["job_description"], "lease_expires": row["lease_expires"],
+                "last_seen": row["last_seen"],
+                "live": bool(row["lease_expires"] and row["lease_expires"] > now)}
 
     async def box_room_unread(self, box):
         """Every handle of a box ('<box>' or '<box>-*') with its rooms + unread, one
