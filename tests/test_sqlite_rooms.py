@@ -47,3 +47,15 @@ async def test_leave(store):
     await store.join("r", "bob")
     await store.leave("r", "bob")
     assert await store.is_member("r", "bob") is False
+
+
+async def test_box_room_unread_is_read_only_and_per_handle(store):
+    await store.create_room("r", "work3-a")
+    await store.join("r", "work3-b")
+    await store.say("r", "work3-a", "hello")
+    rows = await store.box_room_unread("work3")
+    by = {(x["agent_id"], x["conv"]): x["unread"] for x in rows}
+    assert by[("work3-a", "r")] == 0 and by[("work3-b", "r")] == 1
+    # read-only: cursors unchanged, so a real poll still returns the unread
+    got = await store.poll("work3-b", box="work3")
+    assert [m["body"] for o in got for m in o["messages"]] == ["hello"]

@@ -216,3 +216,26 @@ async def test_poll_blank_room_sweeps_all_rooms(client):
     r = (await client.get("/poll", headers=bob_headers(),
                           params={"room": "", "newest_first": True})).json()
     assert sorted(c["conv"] for c in r["conversations"]) == ["a", "b"]
+
+
+def boxh(box, agent):
+    return {"X-Parley-Box": box, "X-Parley-Agent": agent}
+
+
+async def test_whoami_matched_and_downgraded(client):
+    ok = (await client.get("/whoami", headers=boxh("work3", "work3-reach"))).json()
+    assert ok["box"] == "work3" and ok["agent_id"] == "work3-reach" and ok["matched"] is True
+    # a handle that isn't the box or '<box>-*' is silently downgraded to the bare box
+    bad = (await client.get("/whoami", headers=boxh("work3", "evil-bot"))).json()
+    assert bad["agent_id"] == "work3" and bad["matched"] is False
+
+
+async def test_box_rooms_batched_unread(client):
+    # two handles on box work3 in one room; each sees the other's message as unread
+    await client.post("/rooms", json={"name": "r1"}, headers=boxh("work3", "work3-a"))
+    await client.post("/rooms/r1/join", headers=boxh("work3", "work3-b"))
+    await client.post("/rooms/r1/messages", json={"body": "hi from a"}, headers=boxh("work3", "work3-a"))
+    r = (await client.get("/box/rooms", headers=boxh("work3", "work3-a"))).json()
+    assert r["box"] == "work3"
+    assert r["agents"]["work3-a"] == [{"conv": "r1", "unread": 0}]   # own msg excluded
+    assert r["agents"]["work3-b"] == [{"conv": "r1", "unread": 1}]   # sees a's msg

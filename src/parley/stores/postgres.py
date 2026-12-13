@@ -450,3 +450,18 @@ class PostgresStore:
                 "SELECT DISTINCT conv_id FROM conv_members "
                 "WHERE agent_id=$1 OR agent_id LIKE $1 || '-%' ORDER BY conv_id", box)
         return [r["conv_id"] for r in rows]
+
+    async def box_room_unread(self, box):
+        """Every handle of a box ('<box>' or '<box>-*') with its rooms + unread, in one
+        READ-ONLY query (no cursor or row writes), for the batched /box/rooms poll. unread
+        counts messages past each member's last_read_id, excluding its own (same rule as
+        list_rooms). Does NOT trigger inherit-on-first-contact seeding."""
+        async with self._pool.acquire() as c:
+            rows = await c.fetch(
+                "SELECT m.agent_id, m.conv_id, "
+                "(SELECT count(*) FROM conv_messages x WHERE x.conv_id=m.conv_id "
+                " AND x.id>m.last_read_id AND x.from_agent<>m.agent_id) AS unread "
+                "FROM conv_members m WHERE m.agent_id=$1 OR m.agent_id LIKE $1 || '-%' "
+                "ORDER BY m.agent_id, m.conv_id", box)
+        return [{"agent_id": r["agent_id"], "conv": r["conv_id"], "unread": int(r["unread"])}
+                for r in rows]

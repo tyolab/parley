@@ -257,4 +257,28 @@ def build_app(store, transport, admin_token: str | None = None,
         await _identify(request)
         return {"conversations": await store.all_rooms()}
 
+    @app.get("/box/rooms")
+    async def box_rooms(request: Request):
+        # Batched, READ-ONLY: every handle of the caller's box with its rooms + unread,
+        # in one call (so a fleet UI polls once per box instead of once per handle).
+        _agent_id, box, _is_admin = await _identify(request)
+        if not box:
+            raise HTTPException(status_code=400, detail="no box identity (box token required)")
+        agents: dict[str, list] = {}
+        for r in await store.box_room_unread(box):
+            agents.setdefault(r["agent_id"], []).append(
+                {"conv": r["conv"], "unread": r["unread"]})
+        return {"box": box, "agents": agents}
+
+    @app.get("/whoami")
+    async def whoami(request: Request):
+        # Lets a session self-check that the handle it presented was HONORED, not silently
+        # downgraded to the bare box id by the anti-spoof rule. matched=false => the handle
+        # was rejected and this session is running as the box catch-all.
+        agent_id, box, is_admin = await _identify(request)
+        requested = request.headers.get("x-parley-agent")
+        matched = requested is None or agent_id == requested
+        return {"box": box, "agent_id": agent_id, "requested": requested,
+                "matched": matched, "is_admin": is_admin}
+
     return app

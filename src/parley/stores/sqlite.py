@@ -458,3 +458,16 @@ class SqliteStore:
             "SELECT DISTINCT conv_id FROM conv_members "
             "WHERE agent_id=? OR agent_id LIKE ? || '-%' ORDER BY conv_id", (box, box))
         return [r["conv_id"] for r in await cur.fetchall()]
+
+    async def box_room_unread(self, box):
+        """Every handle of a box ('<box>' or '<box>-*') with its rooms + unread, one
+        READ-ONLY query (no writes), for the batched /box/rooms poll. Same self-exclusion
+        as list_rooms; does NOT trigger inherit-on-first-contact seeding."""
+        cur = await self._db.execute(
+            "SELECT m.agent_id AS agent_id, m.conv_id AS conv, "
+            "(SELECT count(*) FROM conv_messages x WHERE x.conv_id=m.conv_id "
+            " AND x.id>m.last_read_id AND x.from_agent<>m.agent_id) AS unread "
+            "FROM conv_members m WHERE m.agent_id=? OR m.agent_id LIKE ? || '-%' "
+            "ORDER BY m.agent_id, m.conv_id", (box, box))
+        return [{"agent_id": r["agent_id"], "conv": r["conv"], "unread": int(r["unread"])}
+                for r in await cur.fetchall()]
