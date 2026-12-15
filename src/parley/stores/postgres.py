@@ -493,9 +493,20 @@ class PostgresStore:
                     break
             effective = effective or base
             negotiated = effective != base
-            badge = await c.fetchval(
-                "INSERT INTO agent_seq(box,name,n) VALUES($1,$2,1) "
-                "ON CONFLICT (box,name) DO UPDATE SET n=agent_seq.n+1 RETURNING n", box, effective)
+            # Mint a badge strictly ABOVE every badge this real_id has ever used — both the
+            # agent_seq counter AND badges the launchers already minted into conv_members
+            # (with real, often stale, memberships). A naive n+1 could land on such a badge;
+            # the fresh handle would then look already-joined, so _seed_if_new skips it and
+            # the agent inherits the OLD badge's rooms/cursors instead of the newest sibling's.
+            cur_n = await c.fetchval(
+                "SELECT n FROM agent_seq WHERE box=$1 AND name=$2", box, effective) or 0
+            mb_members = await c.fetchval(
+                "SELECT COALESCE(MAX(NULLIF(split_part(agent_id,'#',2),'')::int),0) "
+                "FROM conv_members WHERE split_part(agent_id,'#',1)=$1", effective) or 0
+            badge = max(int(cur_n), int(mb_members)) + 1
+            await c.execute(
+                "INSERT INTO agent_seq(box,name,n) VALUES($1,$2,$3) "
+                "ON CONFLICT (box,name) DO UPDATE SET n=EXCLUDED.n", box, effective, badge)
             handle = f"{effective}#{badge}"
             if legacy_handle:
                 has = await c.fetchval(
@@ -506,6 +517,15 @@ class PostgresStore:
                         "SELECT conv_id, $1, MAX(last_read_id), MAX(delivery_read_id) FROM conv_members "
                         "WHERE split_part(agent_id,'#',1)=$2 GROUP BY conv_id "
                         "ON CONFLICT (conv_id, agent_id) DO NOTHING", handle, real_id(legacy_handle))
+            # Seed the fresh badge from its siblings NOW (see SqliteStore.checkin): the badge
+            # is above every existing one, so this handle has no rows yet; MAX(cursor) per room
+            # mirrors _seed_if_new and makes the returned rooms list correct immediately.
+            await c.execute(
+                "INSERT INTO conv_members (conv_id, agent_id, last_read_id, delivery_read_id) "
+                "SELECT conv_id, $1, MAX(last_read_id), MAX(delivery_read_id) FROM conv_members "
+                "WHERE agent_id <> $1 AND split_part(agent_id,'#',1)=$2 GROUP BY conv_id "
+                "ON CONFLICT (conv_id, agent_id) DO NOTHING", handle, effective)
+            self._seeded.add(handle)
             await c.execute(
                 "INSERT INTO agents (real_id, box, name, job_description, lease_pane, lease_expires, last_seen) "
                 "VALUES ($1,$2,$3,$4,$5,$6, now()) ON CONFLICT (real_id) DO UPDATE SET "

@@ -503,12 +503,25 @@ class SqliteStore:
                     break
             effective = effective or base
             negotiated = effective != base
-            await self._db.execute(
-                "INSERT INTO agent_seq(box,name,n) VALUES(?,?,1) "
-                "ON CONFLICT(box,name) DO UPDATE SET n=n+1", (box, effective))
-            bc = await self._db.execute(
+            # Mint a badge strictly ABOVE every badge this real_id has ever used — both the
+            # agent_seq counter AND badges the launchers already minted into conv_members
+            # (with real, often stale, memberships). A naive n+1 could land on such a badge;
+            # the fresh handle would then look already-joined, so _seed_if_new skips it and
+            # the agent inherits the OLD badge's rooms/cursors instead of the newest sibling's.
+            sc = await self._db.execute(
                 "SELECT n FROM agent_seq WHERE box=? AND name=?", (box, effective))
-            badge = (await bc.fetchone())["n"]
+            sr = await sc.fetchone()
+            cur_n = int(sr["n"]) if sr else 0
+            mc = await self._db.execute(
+                "SELECT MAX(CAST(substr(agent_id, instr(agent_id,'#')+1) AS INTEGER)) AS mb "
+                "FROM conv_members WHERE instr(agent_id,'#')>0 AND "
+                "substr(agent_id||'#',1,instr(agent_id||'#','#')-1)=?", (effective,))
+            mr = await mc.fetchone()
+            mb_members = int(mr["mb"]) if mr and mr["mb"] is not None else 0
+            badge = max(cur_n, mb_members) + 1
+            await self._db.execute(
+                "INSERT INTO agent_seq(box,name,n) VALUES(?,?,?) "
+                "ON CONFLICT(box,name) DO UPDATE SET n=excluded.n", (box, effective, badge))
             handle = f"{effective}#{badge}"
             if legacy_handle:
                 hc = await self._db.execute(
@@ -522,6 +535,18 @@ class SqliteStore:
                         "FROM conv_members WHERE "
                         "substr(agent_id||'#',1,instr(agent_id||'#','#')-1)=? GROUP BY conv_id",
                         (handle, now, real_id(legacy_handle)))
+            # Seed the fresh badge from its siblings NOW (eagerly), not lazily on first
+            # contact, so the returned rooms list and /box/rooms are correct immediately.
+            # The badge is above every existing one, so this handle has no rows yet;
+            # INSERT OR IGNORE + MAX(cursor) per room mirror _seed_if_new exactly.
+            await self._db.execute(
+                "INSERT OR IGNORE INTO conv_members "
+                "(conv_id, agent_id, joined_at, last_read_id, delivery_read_id) "
+                "SELECT conv_id, ?, ?, MAX(last_read_id), MAX(delivery_read_id) "
+                "FROM conv_members WHERE agent_id <> ? AND "
+                "substr(agent_id||'#',1,instr(agent_id||'#','#')-1)=? GROUP BY conv_id",
+                (handle, now, handle, effective))
+            self._seeded.add(handle)
             await self._db.execute(
                 "INSERT INTO agents (real_id, box, name, job_description, lease_pane, "
                 "lease_expires, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?) "

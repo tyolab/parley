@@ -205,6 +205,24 @@ async def test_reboot_badge_inherits_rooms_and_cursor_pg():
         await s.close()
 
 
+async def test_checkin_badge_clears_preexisting_launcher_badges_and_seeds_rooms_pg():
+    s = await fresh_store()
+    try:
+        # Launcher-minted badges already carry (stale) memberships; agent_seq is empty.
+        for rm in ("a", "b", "c"):
+            await s.create_room(rm, "x")
+        await s.join("a", "work3-agent-reach#2")            # stale small badge, 1 room
+        for rm in ("a", "b", "c"):
+            await s.join(rm, "work3-agent-reach#7")          # newest badge, 3 rooms
+        r = await s.checkin("work3", "work3-agent-reach", "Reach", "", "pane-1")
+        assert r["badge"] > 7 and r["handle"] == f"work3-agent-reach#{r['badge']}"
+        assert sorted(x["conv"] for x in r["rooms"]) == ["a", "b", "c"]
+        r2 = await s.checkin("work3", "work3-agent-reach", "Reach", "", "pane-1")
+        assert r2["badge"] > r["badge"]
+    finally:
+        await s.close()
+
+
 async def test_checkin_negotiate_and_legacy_seed_pg():
     s = await fresh_store()
     try:
