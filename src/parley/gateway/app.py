@@ -5,7 +5,7 @@ import re
 
 from fastapi import FastAPI, HTTPException, Request
 
-from parley.core.store import extract_mentions, muted_rooms
+from parley.core.store import extract_mentions, mention_targets, muted_rooms
 from parley.gateway.identity import _bearer, resolve_identity
 
 _BOX_RE = r"[A-Za-z0-9._-]+"
@@ -162,8 +162,12 @@ def build_app(store, transport, admin_token: str | None = None,
             # nudge that errors/hangs must not turn a successful send into an ambiguous
             # 500 (which is what made a retry's safety unknowable).
             at = datetime.datetime.now(datetime.UTC).isoformat()
-            _spawn_nudge(name, {"room": name, "from": agent_id, "at": at})
             members = await store.members(name)
+            # `to`: the real_ids of members this message @mentions (excluding the
+            # sender). The idle-wake notifier uses it to poke ONLY the addressed
+            # agent's session, instead of waking everyone in the room on any message.
+            to = mention_targets(body, members, agent_id)
+            _spawn_nudge(name, {"room": name, "from": agent_id, "at": at, "to": to})
             # Warn a sender who is alone in the room: the message is stored but nobody
             # else will receive it. A send into the void is otherwise invisible.
             if not [m for m in members if m != agent_id]:

@@ -30,6 +30,22 @@ def extract_mentions(text: str) -> list[str]:
     return seen
 
 
+def mention_targets(body: str, members, sender: str) -> list[str]:
+    """The real_ids of room MEMBERS @mentioned in `body`, excluding the sender.
+
+    An @mention may be written with or without a session badge ('@alice' or
+    '@alice#3'); a member id always carries one. Both sides are compared on their
+    real_id (badge stripped) so a mention lands on whichever session the agent is
+    currently running. Only members are returned — a mention of someone not in the
+    room cannot be delivered, so it is not a wake target (the say handler surfaces
+    that separately as `unknown_mentions`). Sorted + deduped for a stable nudge."""
+    from parley.core.identity import real_id
+    wanted = {real_id(h) for h in extract_mentions(body)}
+    me = real_id(sender)
+    return sorted({real_id(m) for m in members
+                   if real_id(m) in wanted and real_id(m) != me})
+
+
 def self_filter(agent_id: str, box: str | None, col: str,
                 agent_ph: str, box_ph: str, box_view: bool = False) -> tuple[str, list]:
     """Build the predicate for messages the caller must NOT receive, plus extra
