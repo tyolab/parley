@@ -37,13 +37,26 @@ def perform_wake(to, frm, room, box, *, toast, discover, send):
 # ---- real implementations (tmux + notify-send), all best-effort ----
 
 def _tmux_sockets():
-    """Every tmux socket for this user, by bare name (passed to `tmux -L`)."""
-    base = f"/tmp/tmux-{os.getuid()}"
-    return sorted(os.path.basename(p) for p in glob.glob(base + "/*"))
+    """Full paths of every tmux socket for this user. tmux keeps sockets under
+    `<dir>/tmux-<uid>/` where <dir> is $TMUX_TMPDIR, else $TMPDIR (macOS uses a
+    per-user /var/folders/... dir), else /tmp (Linux). We scan all candidates and
+    address sockets by full path (`tmux -S`) so discovery works on Linux and macOS
+    regardless of where the agent's server lives."""
+    uid = os.getuid()
+    dirs = []
+    for d in (os.environ.get("TMUX_TMPDIR"), os.environ.get("TMPDIR"), "/tmp"):
+        if d:
+            p = os.path.join(d, f"tmux-{uid}")
+            if p not in dirs:
+                dirs.append(p)
+    socks = []
+    for d in dirs:
+        socks.extend(glob.glob(d + "/*"))
+    return sorted(set(socks))
 
 
 def discover_pane(real_id):
-    """(socket, pane_id) of the pane tagged `@parley_agent == real_id`, or None.
+    """(socket_path, pane_id) of the pane tagged `@parley_agent == real_id`, or None.
     Scans every tmux socket so an agent is found whatever server hosts its session."""
     want = _BADGE_RE.sub("", real_id or "")
     if not want:
@@ -51,7 +64,7 @@ def discover_pane(real_id):
     for sock in _tmux_sockets():
         try:
             out = subprocess.run(
-                ["tmux", "-L", sock, "list-panes", "-a", "-F",
+                ["tmux", "-S", sock, "list-panes", "-a", "-F",
                  "#{pane_id}\t#{@parley_agent}"],
                 capture_output=True, text=True, timeout=3).stdout
         except Exception:  # noqa: BLE001 - a dead/again-busy socket is just skipped
@@ -68,19 +81,34 @@ def send_catchup(target, text="/catchup"):
     is not read as a tmux command, and Enter is a separate key so it submits."""
     sock, pane = target
     try:
-        subprocess.run(["tmux", "-L", sock, "send-keys", "-t", pane, "-l", text],
+        subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "-l", text],
                        capture_output=True, timeout=3)
-        subprocess.run(["tmux", "-L", sock, "send-keys", "-t", pane, "Enter"],
+        subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "Enter"],
                        capture_output=True, timeout=3)
     except Exception:  # noqa: BLE001, S110 - best-effort; a failed inject must not crash the notifier
         pass
 
 
 def desktop_toast(label):
-    try:
-        subprocess.run(["notify-send", "Parley", label], capture_output=True, timeout=3)
-    except Exception:  # noqa: BLE001, S110 - no desktop / no notify-send: toast is optional
-        pass
+    """Best-effort desktop toast across platforms: notify-send (Linux/libnotify),
+    terminal-notifier (macOS, if installed), then osascript (macOS built-in). The
+    first one that exists and succeeds wins; no desktop just means toast is skipped."""
+    import shutil
+    attempts = []
+    if shutil.which("notify-send"):
+        attempts.append(["notify-send", "Parley", label])
+    if shutil.which("terminal-notifier"):
+        attempts.append(["terminal-notifier", "-title", "Parley", "-message", label])
+    if shutil.which("osascript"):
+        safe = label.replace('"', "'")
+        attempts.append(["osascript", "-e",
+                         f'display notification "{safe}" with title "Parley"'])
+    for cmd in attempts:
+        try:
+            if subprocess.run(cmd, capture_output=True, timeout=3).returncode == 0:
+                return
+        except Exception:  # noqa: BLE001 - try the next toast backend
+            continue
 
 
 def run_cli(to, frm, room, box):
