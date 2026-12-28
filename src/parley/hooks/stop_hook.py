@@ -9,8 +9,30 @@ hook does nothing (no fetch, no surface) — for a pane whose waking an external
 (e.g. a fleet UI watcher) owns, so the hook and the watcher don't both wake it."""
 import json
 import os
+import re
+import subprocess
 import sys
 import urllib.request
+
+_BADGE_RE = re.compile(r"#\d+$")
+
+
+def tag_pane(handle):
+    """Best-effort: tag this agent's tmux pane with `@parley_agent = <real_id>` so the
+    idle-wake notifier can find the pane to poke when someone @mentions it. Keyed on the
+    stable real_id (badge stripped) since a session's badge changes across reboots. A
+    no-op outside tmux or if tmux isn't available; never raises (fail-open like the hook)."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not handle:
+        return
+    real = _BADGE_RE.sub("", handle)
+    try:
+        # Inside a pane, bare `tmux` targets this pane's own server/socket, so no -L
+        # is needed; -p sets it as a pane option (what the notifier scans for).
+        subprocess.run(["tmux", "set", "-p", "-t", pane, "@parley_agent", real],
+                       capture_output=True, timeout=2)
+    except Exception:  # noqa: BLE001, S110 - tagging is best-effort; never wedge the hook
+        pass
 
 
 def format_messages(conversations):
@@ -61,6 +83,9 @@ def main():
         gw = os.environ.get("PARLEY_GW", "http://127.0.0.1:8790")
         token = os.environ.get("PARLEY_TOKEN")
         handle = os.environ.get("PARLEY_AGENT")
+        # Self-register this pane so the notifier can wake it on an @mention. Cheap and
+        # idempotent; done each turn so a reconnected/renamed pane stays findable.
+        tag_pane(handle)
         poll = fetch_deliver(gw, token, handle)
         action = decide(poll, stop_hook_active, mode)
         if action["kind"] == "block":

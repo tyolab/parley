@@ -65,9 +65,21 @@ def build_parser() -> argparse.ArgumentParser:
     nt.add_argument("--room", action="append", help="room to watch (repeatable)")
     nt.add_argument("--all-rooms", action="store_true",
                     help="watch every room (catch-all); needs a push transport (e.g. tyomq)")
-    nt.add_argument("--wake-cmd", required=True, help="command template, {box}/{room}/{from}")
+    nt.add_argument("--wake-cmd", required=True,
+                    help="command template, {box}/{room}/{from}/{to}")
     nt.add_argument("--box", default="")
     nt.add_argument("--debounce", type=float, default=0.5)
+    nt.add_argument("--max-wakes", type=int, default=4,
+                    help="loop guard: max wakes per target within --window")
+    nt.add_argument("--window", type=float, default=45.0,
+                    help="loop-guard window in seconds")
+
+    wk = sub.add_parser("wake", help="the wake action (toast + /catchup into the "
+                                     "mentioned agent's pane); used as a --wake-cmd")
+    wk.add_argument("--to", default="", help="real_id of the @mentioned agent (empty = toast only)")
+    wk.add_argument("--from", dest="frm", default="")
+    wk.add_argument("--room", default="")
+    wk.add_argument("--box", default="")
     return p
 
 
@@ -292,7 +304,9 @@ def _notify(args):
             url=os.environ.get("PARLEY_REDIS_URL", "redis://127.0.0.1:6379"),
             servers=os.environ.get("PARLEY_NATS", "nats://127.0.0.1:4222"))
         n = Notifier(transport, rooms=rooms, wake_cmd=args.wake_cmd, box=args.box,
-                     debounce_s=args.debounce)
+                     debounce_s=args.debounce,
+                     max_wakes=getattr(args, "max_wakes", 4),
+                     window_s=getattr(args, "window", 45.0))
         await n.start()
         label = "all rooms" if args.all_rooms else ", ".join(rooms)
         print(f"[parley notify] watching {label} (Ctrl-C to stop)")
@@ -305,6 +319,12 @@ def _notify(args):
         asyncio.run(_run())
     except KeyboardInterrupt:
         print("\n[parley notify] stopped")
+
+
+def _wake(args):
+    from parley.notify.wake import run_cli
+    run_cli(args.to, args.frm, args.room, args.box)
+    return 0
 
 
 async def _watch(cfg, room, interval, push=False):
@@ -364,7 +384,8 @@ def main(argv=None):
         raise SystemExit(_enroll(args))
     if args.cmd == "notify":
         raise SystemExit(_notify(args))
-        return
+    if args.cmd == "wake":
+        raise SystemExit(_wake(args))
     cfg = resolve_config(args)
     if args.cmd == "say":
         asyncio.run(_say(cfg, args.room, args.text))
