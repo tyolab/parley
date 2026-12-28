@@ -10,9 +10,21 @@ degrades to "toast only" and never raises."""
 import glob
 import os
 import re
+import shutil
 import subprocess
 
 _BADGE_RE = re.compile(r"#\d+$")
+
+
+def _tmux_bin():
+    """Resolve the tmux executable. A notifier under launchd/systemd runs with a
+    minimal PATH that often excludes Homebrew (/opt/homebrew/bin, /usr/local/bin),
+    so fall back to common locations (and $PARLEY_TMUX) rather than relying on PATH."""
+    return (os.environ.get("PARLEY_TMUX")
+            or shutil.which("tmux")
+            or next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux",
+                                 "/usr/bin/tmux", "/bin/tmux") if os.path.exists(p)), None)
+            or "tmux")
 
 
 def perform_wake(to, frm, room, box, *, toast, discover, send):
@@ -64,7 +76,7 @@ def discover_pane(real_id):
     for sock in _tmux_sockets():
         try:
             out = subprocess.run(
-                ["tmux", "-S", sock, "list-panes", "-a", "-F",
+                [_tmux_bin(), "-S", sock, "list-panes", "-a", "-F",
                  "#{pane_id}\t#{@parley_agent}"],
                 capture_output=True, text=True, timeout=3).stdout
         except Exception:  # noqa: BLE001 - a dead/again-busy socket is just skipped
@@ -81,9 +93,9 @@ def send_catchup(target, text="/catchup"):
     is not read as a tmux command, and Enter is a separate key so it submits."""
     sock, pane = target
     try:
-        subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "-l", text],
+        subprocess.run([_tmux_bin(), "-S", sock, "send-keys", "-t", pane, "-l", text],
                        capture_output=True, timeout=3)
-        subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "Enter"],
+        subprocess.run([_tmux_bin(), "-S", sock, "send-keys", "-t", pane, "Enter"],
                        capture_output=True, timeout=3)
     except Exception:  # noqa: BLE001, S110 - best-effort; a failed inject must not crash the notifier
         pass
