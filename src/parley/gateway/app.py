@@ -5,10 +5,15 @@ import re
 
 from fastapi import FastAPI, HTTPException, Request
 
-from parley.core.store import extract_mentions, mention_targets, muted_rooms
+from parley.core.store import mention_targets, muted_rooms, unknown_mentions
 from parley.gateway.identity import _bearer, resolve_identity
 
 _BOX_RE = r"[A-Za-z0-9._-]+"
+
+# The reserved sender id for admin-posted system/operator messages. It carries no '#'
+# badge and is not a member of any room, so it never collides with a composed agent
+# handle and self_filter never bounces it (every member receives it).
+SYSTEM_SENDER = "system"
 
 
 def _box_ns_ok(real_id: str | None, box: str | None) -> bool:
@@ -147,15 +152,28 @@ def build_app(store, transport, admin_token: str | None = None,
 
     @app.post("/rooms/{name}/messages")
     async def say(request: Request, name: str, payload: dict):
-        agent_id, _box, _is_admin = await _identify(request)
         body = _str_field(payload, "body")
-        # join=true: join-and-send in one call for a room the sender isn't in yet.
-        if payload.get("join") and not await store.is_member(name, agent_id):
-            j = await store.join(name, agent_id)
-            if not j.get("exists"):
-                return {"ok": False, "reason":
-                        f"No conversation named '{name}' exists; cannot join. Create it first."}
-        res = await store.say(name, agent_id, body, payload.get("kind", "say"))
+        kind = payload.get("kind", "say")
+        if kind == "system":
+            # Operator/system announcement: admin-only, posted as a reserved 'system'
+            # sender that is NOT (and need not become) a room member. Orthogonal to
+            # mentions — a system message that says '@all' wakes every member, one
+            # with no mention is simply delivered on the members' next catch-up.
+            _aid, _box, is_admin = await resolve_identity(store, request.headers, admin_token)
+            if not is_admin:
+                raise HTTPException(status_code=403,
+                                    detail="system messages require an admin token")
+            agent_id = SYSTEM_SENDER
+            res = await store.say(name, agent_id, body, "system", enforce_member=False)
+        else:
+            agent_id, _box, _is_admin = await _identify(request)
+            # join=true: join-and-send in one call for a room the sender isn't in yet.
+            if payload.get("join") and not await store.is_member(name, agent_id):
+                j = await store.join(name, agent_id)
+                if not j.get("exists"):
+                    return {"ok": False, "reason":
+                            f"No conversation named '{name}' exists; cannot join. Create it first."}
+            res = await store.say(name, agent_id, body, kind)
         if res.get("ok"):
             # Fire-and-forget the push nudge: schedule it so a slow or stuck transport
             # can never delay or fail the response. The row is already committed, so a
@@ -169,16 +187,18 @@ def build_app(store, transport, admin_token: str | None = None,
             to = mention_targets(body, members, agent_id)
             _spawn_nudge(name, {"room": name, "from": agent_id, "at": at, "to": to})
             # Warn a sender who is alone in the room: the message is stored but nobody
-            # else will receive it. A send into the void is otherwise invisible.
-            if not [m for m in members if m != agent_id]:
+            # else will receive it. A send into the void is otherwise invisible. (Not for
+            # a system message — its 'sender' is never a member, and an operator posting
+            # into a quiet room does not need the lonely-sender nudge.)
+            if kind != "system" and not [m for m in members if m != agent_id]:
                 res = {**res, "warning":
                        f"You are the only member of '{name}'. No one else will receive "
                        f"this until someone joins."}
-            # Flag @mentions of agents who are NOT in this room: the message posted, but
-            # the person it was addressed to will never receive it (the mention-to-a-
-            # non-member failure that a healthy member count does not catch).
-            mset = set(members)
-            unknown = [h for h in extract_mentions(body) if h != agent_id and h not in mset]
+            # Flag @mentions of a specific agent who is NOT in this room: the message
+            # posted, but the person it was addressed to will never receive it (the
+            # mention-to-a-non-member failure a healthy member count does not catch).
+            # Broadcast tokens ('@all') and glob patterns are never 'unknown'.
+            unknown = unknown_mentions(body, members, agent_id)
             if unknown:
                 res = {**res, "unknown_mentions": unknown}
         return res

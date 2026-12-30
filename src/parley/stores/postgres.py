@@ -179,12 +179,19 @@ class PostgresStore:
                 "SELECT agent_id FROM conv_members WHERE conv_id=$1 ORDER BY agent_id", name)
         return [r["agent_id"] for r in rows]
 
-    async def say(self, name, agent_id, body, kind="say"):
-        await self._seed_if_new(agent_id)   # a reboot-fresh badge keeps its inherited rooms
+    async def say(self, name, agent_id, body, kind="say", enforce_member=True):
+        if enforce_member:
+            await self._seed_if_new(agent_id)   # a reboot-fresh badge keeps its inherited rooms
         async with self._pool.acquire() as c:
-            if not await c.fetchval(
-                    "SELECT 1 FROM conv_members WHERE conv_id=$1 AND agent_id=$2", name, agent_id):
-                return {"ok": False, "reason": "not a member — join first"}
+            if enforce_member:
+                if not await c.fetchval(
+                        "SELECT 1 FROM conv_members WHERE conv_id=$1 AND agent_id=$2",
+                        name, agent_id):
+                    return {"ok": False, "reason": "not a member — join first"}
+            elif not await c.fetchval("SELECT 1 FROM conversations WHERE id=$1", name):
+                # Membership-bypass path (system messages): guard room existence so a
+                # nonexistent room never gets an orphan message row.
+                return {"ok": False, "reason": f"no conversation named '{name}'"}
             try:
                 async with c.transaction():
                     # Fail fast if the per-room advisory lock is contended: the timeout
