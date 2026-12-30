@@ -189,9 +189,18 @@ class SqliteStore:
             "SELECT agent_id FROM conv_members WHERE conv_id=? ORDER BY agent_id", (name,))
         return [r["agent_id"] for r in await cur.fetchall()]
 
-    async def say(self, name, agent_id, body, kind="say"):
-        if not await self.is_member(name, agent_id):
-            return {"ok": False, "reason": "not a member — join first"}
+    async def say(self, name, agent_id, body, kind="say", enforce_member=True):
+        if enforce_member:
+            if not await self.is_member(name, agent_id):
+                return {"ok": False, "reason": "not a member — join first"}
+        else:
+            # Membership-bypass path (system/operator messages): the sender is not a
+            # member, so guard room existence here instead of relying on the membership
+            # check, so we never insert an orphan message into a nonexistent room.
+            cur = await self._db.execute(
+                "SELECT 1 FROM conversations WHERE id=?", (name,))
+            if not await cur.fetchone():
+                return {"ok": False, "reason": f"no conversation named '{name}'"}
         async with self._wlock:
             cur = await self._db.execute(
                 "INSERT INTO conv_messages(conv_id,from_agent,body,kind,created_at) "

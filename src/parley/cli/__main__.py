@@ -33,6 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument("--gw", default=None)
     sy.add_argument("--agent", default=None)
     sy.add_argument("--token", default=None)
+    sy.add_argument("--system", action="store_true",
+                    help="post as an admin 'system' announcement (needs an admin token); "
+                         "combine with @all in the text to wake every member")
 
     tk = sub.add_parser("token", help="mint a per-agent token (admin)")
     tk.add_argument("--gw", default=None)
@@ -162,11 +165,11 @@ def _serve(args):
     asyncio.run(_run())
 
 
-async def _say(cfg, room, text):
+async def _say(cfg, room, text, system=False):
     from parley.client import Client
     c = Client(base_url=cfg["gw"], agent=cfg["agent"], token=cfg.get("token"))
     try:
-        print(await c.say(room, text))
+        print(await c.say(room, text, kind="system" if system else "say"))
     finally:
         await c.close()
 
@@ -388,7 +391,7 @@ def main(argv=None):
         raise SystemExit(_wake(args))
     cfg = resolve_config(args)
     if args.cmd == "say":
-        asyncio.run(_say(cfg, args.room, args.text))
+        asyncio.run(_say(cfg, args.room, args.text, system=getattr(args, "system", False)))
     elif args.cmd == "join":
         asyncio.run(_join(cfg, args.room))
     elif args.cmd == "watch":
