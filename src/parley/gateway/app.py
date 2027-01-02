@@ -255,6 +255,14 @@ def build_app(store, transport, admin_token: str | None = None,
     async def deliver(request: Request, room: str | None = None, limit: int | None = None):
         agent_id, box, _is_admin = await _identify(request)
         room = room or None   # blank => all-rooms delivery sweep
+        # A bare-box identity (agent_id == box) means the pane could not name its own
+        # session — no per-session X-Parley-Agent, so the box-bound token resolved to the
+        # box itself. The Stop-hook catch-all must NOT blast the box's room traffic into
+        # such a pane: that surfaces rooms the session never joined (a token-wasting
+        # cross-room blast). Deliver nothing; a concrete per-session handle is required to
+        # receive. Concrete agents ('<box>-agent-...#n' != box) are unaffected.
+        if box and agent_id == box:
+            return {"conversations": []}
         lim = DELIVER_CAP if limit is None else limit
         # Drop-box rooms are posted to but never delivered via the hook (push); exclude
         # them on the catch-all sweep. A named /deliver (room set) is unaffected.
